@@ -57,16 +57,18 @@ CREATE TABLE IF NOT EXISTS releases (
 );
 
 CREATE TABLE IF NOT EXISTS advisories (
-  advisory_id   TEXT PRIMARY KEY,
-  ecosystem     TEXT NOT NULL DEFAULT 'plain',
-  package       TEXT NOT NULL,
-  ranges        TEXT NOT NULL,
-  severity      INTEGER NOT NULL,
-  likelihood    INTEGER NOT NULL,
-  published_day INTEGER NOT NULL,
-  exploited_day INTEGER,
-  amended_day   INTEGER,
-  withdrawn_day INTEGER
+  advisory_id     TEXT PRIMARY KEY,
+  ecosystem       TEXT NOT NULL DEFAULT 'plain',
+  package         TEXT NOT NULL,
+  ranges          TEXT NOT NULL,
+  severity        INTEGER NOT NULL,
+  likelihood      INTEGER NOT NULL,
+  published_day   INTEGER NOT NULL,
+  exploited_day   INTEGER,
+  amended_day     INTEGER,
+  withdrawn_day   INTEGER,
+  published_ranges TEXT,
+  published_severity INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS advisory_amendments (

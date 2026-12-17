@@ -390,12 +390,19 @@ class State:
         row["ranges_text"] = json.loads(row_raw_ranges)
         return row
 
-    def advisory_at(self, conn, advisory_id, day):
+    def advisory_at(self, conn, advisory_id, day, known_day=None):
         """Advisory as it was at the end of `day`: the ranges/severity of
         its last amendment at or before `day` (or its published values),
-        covering nothing before publication or after withdrawal.
-        Returns (advisory_dict, in_coverage) where in_coverage is False
-        when the advisory does not cover on that day."""
+        covering nothing before publication or after withdrawal. With
+        ``known_day`` (a `known` read) only amendments accepted at or
+        before that day count as known. Returns (advisory_dict,
+        in_coverage) where in_coverage is False when the advisory does
+        not cover on that day.
+
+        The moment value is built from the immutable published values
+        (``published_ranges``/``published_severity``) plus the amendments
+        up to `day` — never from the current ``ranges``/``severity``
+        columns, which a later amendment overwrites (D-S4-1)."""
         a = self.advisory(conn, advisory_id)
         if a is None:
             return None, False
@@ -405,14 +412,42 @@ class State:
         # Before publication: covers nothing.
         if a["published_day"] > day:
             return a, False
-        # Amendment: last amendment at or before day.
-        am = conn.execute(
-            "SELECT ranges, severity FROM advisory_amendments "
-            "WHERE advisory_id=? AND day<=? ORDER BY day DESC LIMIT 1",
-            (advisory_id, day),
-        ).fetchone()
+        # Start from the immutable published values.
+        a = dict(a)
+        pub_ranges = a.get("published_ranges")
+        pub_severity = a.get("published_severity")
+        if pub_ranges is not None:
+            a["ranges_text"] = json.loads(pub_ranges)
+            a["ranges"] = []
+            eco = a["ecosystem"]
+            for r in a["ranges_text"]:
+                a["ranges"].append(
+                    {
+                        "introduced": parse_version(eco, r["introduced"])
+                        if r["introduced"] is not None else None,
+                        "fixed": parse_version(eco, r["fixed"])
+                        if r["fixed"] is not None else None,
+                    }
+                )
+        if pub_severity is not None:
+            a["severity"] = pub_severity
+        # Amendment: last amendment at or before day. With ``known_day``
+        # (a `known` read) only amendments accepted at or before that day
+        # are part of what was known.
+        if known_day is not None:
+            am = conn.execute(
+                "SELECT ranges, severity FROM advisory_amendments "
+                "WHERE advisory_id=? AND day<=? AND day<=? "
+                "ORDER BY day DESC LIMIT 1",
+                (advisory_id, day, known_day),
+            ).fetchone()
+        else:
+            am = conn.execute(
+                "SELECT ranges, severity FROM advisory_amendments "
+                "WHERE advisory_id=? AND day<=? ORDER BY day DESC LIMIT 1",
+                (advisory_id, day),
+            ).fetchone()
         if am is not None:
-            a = dict(a)
             if am["ranges"] is not None:
                 a["ranges_text"] = json.loads(am["ranges"])
                 a["ranges"] = []
@@ -451,6 +486,65 @@ class State:
 
     def all_advisories(self, conn):
         return [self.advisory(conn, r["advisory_id"]) for r in conn.execute("SELECT * FROM advisories").fetchall()]
+
+    def advisories_at(self, conn, day):
+        """Advisories as known at the end of `day`: every advisory published
+        up to `day`, with the ranges/severity of its last amendment up to
+        `day` (or its published values) and covering nothing after a
+        withdrawal up to `day`. Used by moment reads (as_of/known).
+        Built from the immutable published values plus amendments up to
+        `day` — never from the current ``ranges``/``severity`` columns
+        (D-S4-1)."""
+        rows = conn.execute(
+            "SELECT * FROM advisories WHERE published_day<=?", (day,)
+        ).fetchall()
+        out = []
+        for r in rows:
+            a = dict(r)
+            eco = a["ecosystem"]
+            # Start from the immutable published values.
+            pub_ranges = a.get("published_ranges")
+            raw = pub_ranges if pub_ranges is not None else a["ranges"]
+            a["ranges_text"] = json.loads(raw)
+            a["ranges"] = json.loads(raw)
+            if a.get("published_severity") is not None:
+                a["severity"] = a["published_severity"]
+            if a["withdrawn_day"] is not None and a["withdrawn_day"] <= day:
+                a["covers"] = False
+                out.append(a)
+                continue
+            am = conn.execute(
+                "SELECT ranges, severity FROM advisory_amendments "
+                "WHERE advisory_id=? AND day<=? ORDER BY day DESC LIMIT 1",
+                (a["advisory_id"], day),
+            ).fetchone()
+            if am is not None:
+                if am["ranges"] is not None:
+                    a["ranges_text"] = json.loads(am["ranges"])
+                    a["ranges"] = json.loads(am["ranges"])
+                if am["severity"] is not None:
+                    a["severity"] = am["severity"]
+            a["covers"] = True
+            out.append(a)
+        return out
+
+    def advisories_at_parsed(self, conn, day):
+        """As advisories_at, with `ranges` parsed to comparable keys."""
+        out = []
+        for a in self.advisories_at(conn, day):
+            a = dict(a)
+            eco = a["ecosystem"]
+            parsed = []
+            for r in a["ranges_text"]:
+                parsed.append({
+                    "introduced": parse_version(eco, r["introduced"])
+                    if r["introduced"] is not None else None,
+                    "fixed": parse_version(eco, r["fixed"])
+                    if r["fixed"] is not None else None,
+                })
+            a["ranges"] = parsed
+            out.append(a)
+        return out
 
     # -- scans --------------------------------------------------------------
     def current_packages(self, conn, deployment_id, day=None):
@@ -609,30 +703,46 @@ class State:
         for adv in relevant:
             self._recompute_intervals(conn, deployment_id, adv)
 
-    def _recompute_intervals(self, conn, deployment_id, adv):
-        """Rewrite exposure rows for (deployment, advisory) from the
-        moment-based intervals where rule 2 holds."""
-        # Candidate event days.
+    def _intervals_for(self, conn, deployment_id, adv, known_day=None):
+        """Open intervals (open_day, close_day or None) for (deployment,
+        advisory) where moment-based rule 2 holds, evaluated over the
+        event set the service knew at the end of ``known_day`` (default:
+        now — the full event set).
+
+        ``adv`` is the advisory as of the day read (its ranges/severity
+        reflect the last amendment up to that day); the amendment table is
+        still read in full so a late amendment reshapes only the days
+        after it, never the past (D-S4-1). Candidate event days are
+        publication, amendments, withdrawal and the deployment's scans,
+        each kept only when dated at most the day read and, with
+        ``known_day``, accepted at or before it."""
         days = set()
         days.add(adv["published_day"])
         for r in conn.execute(
             "SELECT day FROM advisory_amendments WHERE advisory_id=?",
             (adv["advisory_id"],),
         ).fetchall():
+            if known_day is not None and r["day"] > known_day:
+                continue
             days.add(r["day"])
         if adv["withdrawn_day"] is not None:
-            days.add(adv["withdrawn_day"])
+            if known_day is None or adv["withdrawn_day"] <= known_day:
+                days.add(adv["withdrawn_day"])
         for r in conn.execute(
             "SELECT day FROM scans WHERE deployment_id=?",
             (deployment_id,),
         ).fetchall():
-            days.add(r["day"])
+            d = r["day"]
+            if known_day is not None and d > known_day:
+                continue
+            days.add(d)
         sorted_days = sorted(days)
         # Evaluate rule 2 at each event day; the state holds from that day
         # until just before the next event day.
         states = []  # (day, in_range)
         for d in sorted_days:
-            adv_at, covers = self.advisory_at(conn, adv["advisory_id"], d)
+            adv_at, covers = self.advisory_at(conn, adv["advisory_id"], d,
+                                              known_day=known_day)
             inr = covers and self._in_range_at(conn, deployment_id, adv_at, d)
             states.append((d, inr))
         # Build intervals: a state starting at day d_i holds for
@@ -654,6 +764,13 @@ class State:
                 close = states[j][0]  # closes at the next event day
             intervals.append((d_i, close))
             i = j
+        return intervals
+
+    def _recompute_intervals(self, conn, deployment_id, adv):
+        """Rewrite exposure rows for (deployment, advisory) from the
+        moment-based intervals where rule 2 holds (full current event
+        set; the write path always stores the whole history)."""
+        intervals = self._intervals_for(conn, deployment_id, adv)
         # Persist the intervals.
         eco, pkg = adv["ecosystem"], adv["package"]
         for open_day, close_day in intervals:
@@ -720,6 +837,83 @@ class State:
             else:
                 row["overdue"] = day > row["fix_by"]
             out.append(row)
+        out.sort(key=lambda r: (r["deployment_id"], r["advisory_id"]))
+        return out
+
+    def exposures_at_moment(self, conn, day, known_day=None):
+        """Exposures open at the end of `day` as the service knew them at
+        the end of `known_day` (default: now — the full event set).
+
+        The event set is filtered to requests dated at most the moment:
+        publications, amendments and withdrawals up to `day`, the
+        deployment's scans up to `day`; when `known_day` is given,
+        additionally to requests accepted at or before `known_day`
+        (same-day replacements: the last accepted wins, which the
+        persisted tables already hold). This is what keeps a late
+        amendment or withdrawal from rewriting a past read (D-S4-1).
+        `fix_by` uses the advisory's severity as of `day`;
+        `accepted_until`/`overdue` are relative to `day`."""
+        out = []
+        for d in self.all_deployments(conn):
+            dep_id = d["deployment_id"]
+            # What the deployment runs at the end of `day`.
+            pkgs, _last = self.current_packages(conn, dep_id, day=day)
+            for a in self.advisories_at_parsed(conn, day):
+                if known_day is not None and a["published_day"] > known_day:
+                    # Not yet known at the end of `known_day`: nothing is
+                    # open as known there (the intervals below would all
+                    # start after `known_day` anyway).
+                    continue
+                # Only advisories on a package the deployment runs up to
+                # `day` can be open on `day` (rule 2 needs the package).
+                if not any(e == a["ecosystem"] and p == a["package"]
+                           for e, p, _v in pkgs):
+                    continue
+                # Intervals over the event set known at `known_day`
+                # (or now): a late amendment/withdrawal never reshapes
+                # the past (D-S4-1).
+                intervals = self._intervals_for(conn, dep_id, a,
+                                                known_day=known_day)
+                for open_day, close_day in intervals:
+                    if open_day > day or (close_day is not None
+                                          and close_day <= day):
+                        continue
+                    # The exposure must also be covered on the day read
+                    # (withdrawn after it, or not yet published, close it).
+                    adv_at, covers = self.advisory_at(
+                        conn, a["advisory_id"], day, known_day=known_day)
+                    if adv_at is None or not covers:
+                        continue
+                    version_text = "0.0.0"
+                    srow = conn.execute(
+                        "SELECT packages FROM scans WHERE deployment_id=? "
+                        "AND day<=? ORDER BY day DESC LIMIT 1",
+                        (dep_id, open_day),
+                    ).fetchone()
+                    if srow is not None:
+                        for e2, p2, vtext in json.loads(srow["packages"]):
+                            if e2 == a["ecosystem"] and p2 == a["package"]:
+                                version_text = vtext
+                    fix_by = self.fix_by_for(adv_at["severity"], open_day)
+                    accepted_until = self.acceptance_for(
+                        conn, dep_id, a["advisory_id"], day)
+                    row = {
+                        "deployment_id": dep_id,
+                        "advisory_id": a["advisory_id"],
+                        "ecosystem": a["ecosystem"],
+                        "package": a["package"],
+                        "version": version_text,
+                        "opened_day": open_day,
+                        "closed_day": close_day,
+                        "fix_by": fix_by,
+                        "advisory": adv_at,
+                        "exploited": (adv_at["exploited_day"] is not None
+                                      and adv_at["exploited_day"] <= day),
+                        "accepted_until": accepted_until,
+                        "overdue": (accepted_until is None
+                                    and day > fix_by),
+                    }
+                    out.append(row)
         out.sort(key=lambda r: (r["deployment_id"], r["advisory_id"]))
         return out
 

@@ -564,12 +564,14 @@ class Api:
             for r in body["ranges"]
         ]
         day = body["day"]
+        stored_json = json.dumps(stored)
         conn.execute(
             "INSERT INTO advisories(advisory_id, ecosystem, package, ranges, "
-            "severity, likelihood, published_day, exploited_day) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, NULL)",
-            (aid, eco, body["package"], json.dumps(stored), body["severity"],
-             body["likelihood"], day),
+            "severity, likelihood, published_day, exploited_day, "
+            "published_ranges, published_severity) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+            (aid, eco, body["package"], stored_json, body["severity"],
+             body["likelihood"], day, stored_json, body["severity"]),
         )
         self.state.bump_day(conn, day)
         # Publication may open exposures for deployments already running an
@@ -765,45 +767,14 @@ class Api:
 
     # ------------------------------------------------------------------
     # Reading what was known (stage-4 `known` parameter)
+    #
+    # The `known` parameter does not need its own state snapshot: a moment
+    # read (state.exposures_at_moment) already restricts the event set to
+    # requests dated at most the day read, and additionally to requests
+    # accepted at or before `known`. Same-day replacements keep the last
+    # accepted value in the persisted tables, which is exactly "as the
+    # service knew it at the end of day known".
     # ------------------------------------------------------------------
-    def _known_state(self, conn, known):
-        """The fleet as the service knew it at the end of day `known`:
-        the state after every accepted request whose day is at most `known`
-        (i.e. before it first accepted a request with a day greater than
-        `known`). Rows dated > known are excluded by their date, and for
-        same-day replacements the last accepted (highest rowid) wins,
-        matching the order the service accepted them. Returns a dict of
-        filtered row-lists."""
-        def q(sql, args=()):
-            return [dict(r) for r in
-                    conn.execute(sql, args).fetchall()]
-
-        releases = q("SELECT * FROM releases WHERE day<=?", (known,))
-        advisories = q("SELECT * FROM advisories WHERE published_day<=?",
-                       (known,))
-        # Last accepted scan per (deployment, day) at or before known.
-        scans = q(
-            "SELECT s.* FROM scans s WHERE s.day<=? AND s.rowid IN "
-            "(SELECT MAX(rowid) FROM scans WHERE day<=? "
-            "GROUP BY deployment_id, day)", (known, known))
-        dep_versions = q(
-            "SELECT * FROM dep_versions WHERE valid_from<=?", (known,))
-        plans = q("SELECT * FROM plans WHERE day<=?", (known,))
-        yanks = q("SELECT * FROM yanks WHERE day<=?", (known,))
-        freezes = q("SELECT * FROM freezes WHERE day<=?", (known,))
-        acceptances = q("SELECT * FROM acceptances WHERE day<=?",
-                        (known,))
-        return {
-            "day": known,
-            "releases": releases,
-            "advisories": advisories,
-            "scans": scans,
-            "dep_versions": dep_versions,
-            "plans": plans,
-            "yanks": yanks,
-            "freezes": freezes,
-            "acceptances": acceptances,
-        }
 
     # ------------------------------------------------------------------
     # POST /deployments/{id}/scans
@@ -1001,18 +972,15 @@ class Api:
             if sf is not None and known < int(sf):
                 raise ValidationError("known out of range")
 
-        # With `known`, the response shows day as_of as the service knew it
-        # at the end of day known: recompute the exposures from the request
-        # log (only requests with day <= known count) and read them at as_of.
-        known_state = None
-        if known is not None:
-            known_state = self._known_state(conn, known)
-
         day = as_of if as_of is not None else self.state.highest_day(conn)
-        if known_state is not None:
-            # The day read is as_of (the day being shown); accepted_until,
-            # overdue and fix_by are all relative to it.
-            rows = self._exposures_known(conn, known_state, day, day_read=day)
+        if as_of is not None:
+            # Moment read (D-S4-1): day as_of as the service knew it — the
+            # event set restricted to requests dated at most as_of (and,
+            # with `known`, at most known); fix_by from the severity as of
+            # the day read. The persisted rows are only ever a cache of the
+            # present, so they are not used for a past read.
+            rows = self.state.exposures_at_moment(conn, day,
+                                                  known_day=known)
         else:
             rows = self.state.exposures_open_on(conn, day)
         if role == ROLE_TEAM:
@@ -1062,128 +1030,6 @@ class Api:
                 "accepted_until": r.get("accepted_until"),
             })
         return 200, {"exposures": out, "has_more": has_more}
-
-    def _exposures_known(self, conn, ks, as_of, day_read):
-        """Open exposures on day as_of as the service knew them at end of
-        day known (state filtered by the request log), with fix_by/overdue
-        using the severity on the day read."""
-        rows = []
-        advisories = {a["advisory_id"]: a for a in
-                      [self._adv_from_row(a) for a in ks["advisories"]]}
-        # For each deployment, the day of its latest known scan up to as_of.
-        dep_lastscan = {}
-        for s in ks["scans"]:
-            d = s["deployment_id"]
-            if s["day"] > as_of:
-                continue
-            prev = dep_lastscan.get(d)
-            if prev is None or s["day"] > prev:
-                dep_lastscan[d] = s["day"]
-        # Build running version per dep at as_of (from that latest known scan).
-        dep_pkgs = {}
-        for d in dep_lastscan:
-            latest = [s for s in ks["scans"]
-                      if s["deployment_id"] == d and s["day"] ==
-                      dep_lastscan[d]][0]
-            pkgs = {}
-            for e, p, vtext in json.loads(latest["packages"]):
-                pkgs[(e, p)] = vtext
-            dep_pkgs[d] = pkgs
-        for d in dep_lastscan:
-            pkgs = dep_pkgs.get(d, {})
-            for a_row in advisories.values():
-                aid = a_row["advisory_id"]
-                eco, pkg = a_row["ecosystem"], a_row["package"]
-                if (eco, pkg) not in pkgs:
-                    continue
-                vkey = parse_version(eco, pkgs[(eco, pkg)])
-                # In range at as_of (known advisory values = published,
-                # since v3 never amended; but honour known amendments if any).
-                if not ranges_contain(vkey, a_row["ranges"]):
-                    continue
-                # Open at as_of: started holding on some day <= as_of.
-                opened = self._known_open_day(
-                    conn, ks, d, a_row, as_of)
-                if opened is None:
-                    continue
-                # Still open (not closed after as_of): check no known
-                # close before as_of then reopen; simplified: it is open at
-                # as_of and stays open until a later known scan/withdrawal.
-                fix_by = self.state.fix_by_for(
-                    a_row["severity"], opened)
-                accepted_until = self._known_acceptance(
-                    ks, d, aid, day_read)
-                row = {
-                    "deployment_id": d,
-                    "advisory_id": aid,
-                    "ecosystem": eco,
-                    "package": pkg,
-                    "version": pkgs[(eco, pkg)],
-                    "opened_day": opened,
-                    "fix_by": fix_by,
-                    "exploited": (a_row["exploited_day"] is not None
-                                  and a_row["exploited_day"] <= as_of),
-                    "overdue": (accepted_until is None
-                                and day_read > fix_by),
-                    "accepted_until": accepted_until,
-                }
-                rows.append(row)
-        rows.sort(key=lambda r: (r["deployment_id"], r["advisory_id"]))
-        return rows
-
-    def _known_acceptance(self, ks, dep_id, aid, day):
-        best = None
-        for ac in ks["acceptances"]:
-            if ac["deployment_id"] == dep_id and ac["advisory_id"] == aid:
-                if ac["from_day"] <= day <= ac["until_day"]:
-                    if best is None or ac["until_day"] > best:
-                        best = ac["until_day"]
-        return best
-
-    def _adv_from_row(self, a):
-        eco = a["ecosystem"]
-        parsed = []
-        for r in json.loads(a["ranges"]):
-            parsed.append({
-                "introduced": parse_version(eco, r["introduced"])
-                if r["introduced"] is not None else None,
-                "fixed": parse_version(eco, r["fixed"])
-                if r["fixed"] is not None else None,
-            })
-        a = dict(a)
-        a["ranges"] = parsed
-        return a
-
-    def _known_open_day(self, conn, ks, dep_id, a_row, as_of):
-        """The day rule 2 first started to hold (per the known request log)
-        for (dep, advisory), at or before as_of, or None."""
-        # Candidate days: published_day and known scan days up to as_of.
-        days = set([a_row["published_day"]])
-        for s in ks["scans"]:
-            if s["deployment_id"] == dep_id and s["day"] <= as_of:
-                days.add(s["day"])
-        days.add(0)
-        for d in sorted(days):
-            if d > as_of:
-                break
-            # running version at d (latest known scan up to d)
-            latest = None
-            for s in ks["scans"]:
-                if s["deployment_id"] == dep_id and s["day"] <= d:
-                    if latest is None or s["day"] > latest["day"]:
-                        latest = s
-            if latest is None:
-                continue
-            pkgs = {}
-            for e, p, vtext in json.loads(latest["packages"]):
-                pkgs[(e, p)] = vtext
-            vkey = pkgs.get((a_row["ecosystem"], a_row["package"]))
-            if vkey is None:
-                continue
-            vkey = parse_version(a_row["ecosystem"], vkey)
-            if ranges_contain(vkey, a_row["ranges"]):
-                return d
-        return None
 
     def _check_as_of_floor(self, conn, as_of):
         """After importing a stage-2 doc, as_of must be at least the
@@ -1798,13 +1644,17 @@ class Api:
             if sf is not None and known < int(sf):
                 raise ValidationError("known out of range")
         day = as_of if as_of is not None else self.state.highest_day(conn)
-        if known is not None:
-            ks = self._known_state(conn, known)
-            rows = self._exposures_known(conn, ks, day, day_read=day)
+        if as_of is not None:
+            # Moment read (D-S4-1): same filtered event set as /exposures,
+            # with overdue/fix_by relative to the day read. Risk uses the
+            # advisory's severity as of the day read and the deployment's
+            # criticality as of the day read.
+            rows = self.state.exposures_at_moment(conn, day,
+                                                  known_day=known)
             open_count = len(rows)
             overdue = sum(1 for r in rows if r["overdue"])
             exploited_open = sum(1 for r in rows if r["exploited"])
-            risk = sum(self._weight_known(conn, r, ks, day) for r in rows)
+            risk = sum(self.state.weight_of(conn, r, day) for r in rows)
         else:
             rows = self.state.exposures_open_on(conn, day)
             open_count = len(rows)
@@ -1818,39 +1668,6 @@ class Api:
             "exploited_open": exploited_open,
             "risk": risk,
         }
-
-    def _weight_known(self, conn, row, ks, day):
-        """Weight of a known-state exposure on `day`, using the known
-        criticality (as of day) and accepted-until."""
-        if row.get("accepted_until") is not None:
-            return 0
-        crit = self._known_criticality(conn, ks, row["deployment_id"], day)
-        if crit is None:
-            return 0
-        adv = self._adv_from_row(next(
-            a for a in ks["advisories"]
-            if a["advisory_id"] == row["advisory_id"]))
-        w = crit * adv["severity"]
-        if adv["exploited_day"] is not None and adv["exploited_day"] <= day:
-            w *= 10
-        if day > row["fix_by"]:
-            w *= 5
-        return w
-
-    def _known_criticality(self, conn, ks, dep_id, day):
-        """The deployment's criticality as of `day` under the known state."""
-        row = self.state.deployment(conn, dep_id)
-        if row is None:
-            return None
-        base = row["criticality"]
-        best = None
-        for dv in ks["dep_versions"]:
-            if dv["deployment_id"] == dep_id and dv["valid_from"] <= day:
-                if best is None or dv["valid_from"] > best["valid_from"]:
-                    best = dv
-        if best is not None:
-            return best["criticality"]
-        return base
 
     # ------------------------------------------------------------------
     # GET /dashboard  (HTML, no token)
@@ -1912,9 +1729,16 @@ class Api:
             "FROM releases").fetchall()]
         for r in releases:
             r["requires"] = json.loads(r["requires"])
-        advisories = [self._advisory_public(a["advisory_id"], conn)
-                      for a in conn.execute(
-                          "SELECT advisory_id FROM advisories").fetchall()]
+        advisories = []
+        for a in conn.execute(
+                "SELECT * FROM advisories").fetchall():
+            pub = self._advisory_public(a["advisory_id"], conn)
+            a = dict(a)
+            if a["published_ranges"] is not None:
+                pub["published_ranges"] = json.loads(a["published_ranges"])
+            if a["published_severity"] is not None:
+                pub["published_severity"] = a["published_severity"]
+            advisories.append(pub)
         amendments = [dict(r) for r in conn.execute(
             "SELECT advisory_id, day, ranges, severity "
             "FROM advisory_amendments").fetchall()]
@@ -2299,15 +2123,29 @@ class Api:
                      r["day"], json.dumps(reqs)),
                 )
             for a in doc["advisories"]:
+                # v4 docs carry published_ranges/published_severity (the
+                # immutable published values). v3 docs never amended, so
+                # the current values ARE the published values.
+                pub_ranges = a.get("published_ranges")
+                pub_sev = a.get("published_severity")
+                if pub_ranges is None:
+                    # Reconstruct: published values = values before any
+                    # amendment. For v3 (no amendments) this is the
+                    # current value. For v4 we stored it explicitly.
+                    pub_ranges = a["ranges"]
+                if pub_sev is None:
+                    pub_sev = a["severity"]
                 w.execute(
                     "INSERT INTO advisories(advisory_id, ecosystem, package, "
                     "ranges, severity, likelihood, published_day, "
-                    "exploited_day, amended_day, withdrawn_day) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "exploited_day, amended_day, withdrawn_day, "
+                    "published_ranges, published_severity) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (a["advisory_id"], a.get("ecosystem", "plain"),
                      a["package"], json.dumps(a["ranges"]), a["severity"],
                      a["likelihood"], a["published_day"], a["exploited_day"],
-                     a.get("amended_day"), a.get("withdrawn_day")),
+                     a.get("amended_day"), a.get("withdrawn_day"),
+                     json.dumps(pub_ranges), pub_sev),
                 )
             for am in doc.get("amendments", []):
                 w.execute(
