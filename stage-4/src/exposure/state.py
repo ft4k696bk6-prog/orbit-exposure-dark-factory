@@ -890,8 +890,10 @@ class State:
         amendment or withdrawal from rewriting a past read (D-S4-1).
         `fix_by` uses the advisory's severity as of `day`;
         `accepted_until`/`overdue` are relative to `day`."""
-        # Advisories visible: published by the day read (or by known_day
-        # for a known read — the service knew it at end of known_day).
+        # Advisories visible: published by the day read, OR for a known
+        # read, published by known_day (the service knew it at end of
+        # known_day). Part 5: the known read must not erase the past of
+        # as_of..known — a late publication must not move opened_day.
         adv_day = known_day if known_day is not None else day
         out = []
         for d in self.all_deployments(conn):
@@ -907,11 +909,12 @@ class State:
                 intervals = self._intervals_for(conn, dep_id, a,
                                                 known_day=known_day)
                 for open_day, close_day in intervals:
-                    # The exposure opens when the deployment first runs
-                    # an in-range version. The advisory's publication
-                    # day is already in the event set (it's added to
-                    # `days` in _intervals_for), so the interval's
-                    # open_day is the first day BOTH conditions hold.
+                    # D-S4-3: the exposure's opened_day is the day the
+                    # deployment first ran an in-range version (the
+                    # interval's open day), NOT the advisory's
+                    # publication day. A late publication must not move
+                    # opened_day — the known read must not erase the
+                    # past of as_of..known.
                     if open_day > day or (close_day is not None
                                           and close_day <= day):
                         continue
