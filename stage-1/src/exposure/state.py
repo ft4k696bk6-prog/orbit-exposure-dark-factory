@@ -1,0 +1,561 @@
+"""Domain model and state machine for the Exposure service.
+
+Everything here operates on a SQLite connection inside a transaction. All
+parsing/validation helpers raise ``ValidationError`` (422), ``NotFound``
+(404) and ``Conflict`` (409) which the HTTP layer turns into responses.
+"""
+
+import json
+import re
+
+from .store import Store
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+VERSION_RE = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$")
+
+
+class ValidationError(Exception):
+    """422 validation_failed."""
+
+    def __init__(self, message="validation_failed"):
+        super().__init__(message)
+        self.message = message
+
+
+class NotFound(Exception):
+    """404 not_found."""
+
+    def __init__(self, message="not_found"):
+        super().__init__(message)
+        self.message = message
+
+
+class Conflict(Exception):
+    """409 <code>."""
+
+    def __init__(self, code, message=None):
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+
+
+# --------------------------------------------------------------------------
+# Versions, ranges, names
+# --------------------------------------------------------------------------
+
+def parse_version(text):
+    """Return the version as a tuple, or raise ValidationError."""
+    if not isinstance(text, str) or not VERSION_RE.match(text):
+        raise ValidationError("invalid version")
+    parts = text.split(".")
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+
+def version_newer(a, b):
+    """True if tuple a is newer than tuple b (component-wise numeric)."""
+    return a > b
+
+
+def range_inside(version, introduced, fixed):
+    """version, introduced, fixed are tuples or None (as parsed)."""
+    if introduced is not None and version < introduced:
+        return False
+    if fixed is not None and version >= fixed:
+        return False
+    return True
+
+
+def check_package_name(name):
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        raise ValidationError("invalid package name")
+    return name
+
+
+def check_id(value, field):
+    if not isinstance(value, str) or not ID_RE.match(value):
+        raise ValidationError("invalid %s" % field)
+    return value
+
+
+def parse_ranges(raw):
+    """Validate and normalize an advisory ranges list. Returns list of
+    {"introduced": tuple|None, "fixed": tuple|None}."""
+    if not isinstance(raw, list) or not (1 <= len(raw) <= 10):
+        raise ValidationError("ranges must hold 1 to 10 ranges")
+    out = []
+    for i, r in enumerate(raw):
+        if not isinstance(r, dict) or set(r.keys()) != {"introduced", "fixed"}:
+            raise ValidationError("invalid range")
+        intro, fixed = r["introduced"], r["fixed"]
+        parsed = {}
+        for field in ("introduced", "fixed"):
+            val = r[field]
+            if val is None:
+                parsed[field] = None
+            else:
+                parsed[field] = parse_version(val)
+        if parsed["introduced"] is not None and parsed["fixed"] is not None:
+            if parsed["introduced"] >= parsed["fixed"]:
+                raise ValidationError("introduced must be older than fixed")
+        out.append(parsed)
+    return out
+
+
+def ranges_contain(version, ranges):
+    return any(range_inside(version, r["introduced"], r["fixed"]) for r in ranges)
+
+
+# --------------------------------------------------------------------------
+# JSON body validation helpers
+# --------------------------------------------------------------------------
+
+def as_int(value, field, lo=None, hi=None, allow_null=False):
+    if allow_null and value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError("invalid %s" % field)
+    if lo is not None and value < lo:
+        raise ValidationError("%s out of range" % field)
+    if hi is not None and value > hi:
+        raise ValidationError("%s out of range" % field)
+    return value
+
+
+def strict_obj(obj, fields, allow_extra=False):
+    """obj must be a JSON object whose keys are a subset (or exactly) the
+    named fields."""
+    if not isinstance(obj, dict):
+        raise ValidationError("body must be an object")
+    if allow_extra:
+        return obj
+    extra = set(obj.keys()) - set(fields)
+    if extra:
+        raise ValidationError("unexpected field: %s" % sorted(extra)[0])
+    return obj
+
+
+def get_int(body, field, lo=None, hi=None, required=True, allow_null=False):
+    if field not in body:
+        if required and not allow_null:
+            raise ValidationError("missing field: %s" % field)
+        return None
+    return as_int(body[field], field, lo, hi, allow_null=allow_null)
+
+
+def windows_from(w):
+    if not isinstance(w, list) or not w:
+        raise ValidationError("windows must be a non-empty list")
+    for x in w:
+        as_int(x, "windows item", 0, 6)
+    if len(set(w)) != len(w):
+        raise ValidationError("windows must be distinct")
+    return list(w)
+
+
+# --------------------------------------------------------------------------
+# State helpers
+# --------------------------------------------------------------------------
+
+class State:
+    """Reads and writes over a connection. All list-reading helpers are
+    used inside a transaction, so the snapshot is consistent."""
+
+    def __init__(self, store):
+        self.store = store
+
+    # -- days -------------------------------------------------------------
+    def highest_day(self, conn):
+        row = conn.execute("SELECT value FROM meta WHERE key='highest_day'").fetchone()
+        return int(row["value"]) if row else 0
+
+    def bump_day(self, conn, day):
+        cur = self.highest_day(conn)
+        if day > cur:
+            Store._meta_set(conn, "highest_day", day)
+
+    # -- teams / deployments ----------------------------------------------
+    def team_exists(self, conn, team_id):
+        return conn.execute(
+            "SELECT 1 FROM teams WHERE team_id=?", (team_id,)
+        ).fetchone() is not None
+
+    def deployment(self, conn, deployment_id):
+        return conn.execute(
+            "SELECT * FROM deployments WHERE deployment_id=?", (deployment_id,)
+        ).fetchone()
+
+    def deployment_team(self, conn, deployment_id):
+        row = self.deployment(conn, deployment_id)
+        return row["team_id"] if row else None
+
+    def all_deployments(self, conn, team_id=None):
+        if team_id is None:
+            rows = conn.execute("SELECT * FROM deployments").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM deployments WHERE team_id=?", (team_id,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def criticality_at(self, conn, deployment_id, day):
+        row = conn.execute(
+            "SELECT criticality, windows FROM dep_versions "
+            "WHERE deployment_id=? AND valid_from<=? "
+            "ORDER BY valid_from DESC LIMIT 1",
+            (deployment_id, day),
+        ).fetchone()
+        if row is None:
+            base = self.deployment(conn, deployment_id)
+            return (base["criticality"], json.loads(base["windows"])) if base else (None, None)
+        return (row["criticality"], json.loads(row["windows"]))
+
+    # -- releases -----------------------------------------------------------
+    def release_exists(self, conn, package, version):
+        return conn.execute(
+            "SELECT 1 FROM releases WHERE package=? AND version=?", (package, version)
+        ).fetchone() is not None
+
+    def newer_releases(self, conn, package, version):
+        """Released versions of package strictly newer than tuple version,
+        oldest first."""
+        rows = conn.execute(
+            "SELECT version FROM releases WHERE package=?", (package,)
+        ).fetchall()
+        vtuple = {
+            "v": parse_version(r["version"])
+            for r in rows
+        }
+        newer = sorted(
+            (r["version"], parse_version(r["version"]))
+            for r in rows
+            if parse_version(r["version"]) > version
+        )
+        return newer
+
+    # -- advisories ----------------------------------------------------------
+    def advisory(self, conn, advisory_id):
+        row = conn.execute(
+            "SELECT * FROM advisories WHERE advisory_id=?", (advisory_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        row = dict(row)
+        row["ranges"] = json.loads(row["ranges"])
+        # ranges tuples are serialized as "M.m.p" or null
+        parsed = []
+        for r in row["ranges"]:
+            parsed.append(
+                {
+                    "introduced": parse_version(r["introduced"]) if r["introduced"] is not None else None,
+                    "fixed": parse_version(r["fixed"]) if r["fixed"] is not None else None,
+                }
+            )
+        row["ranges"] = parsed
+        return row
+
+    def all_advisories(self, conn):
+        return [self.advisory(conn, r["advisory_id"]) for r in conn.execute("SELECT * FROM advisories").fetchall()]
+
+    # -- scans --------------------------------------------------------------
+    def current_packages(self, conn, deployment_id, day=None):
+        """Latest scan at or before ``day`` (or overall if ``day`` is
+        None): list of (package, version_tuple) in package order, or [] if
+        no scan. Returns (packages, last_scan_day) where last_scan_day is
+        None before the first scan."""
+        if day is None:
+            row = conn.execute(
+                "SELECT day, packages FROM scans WHERE deployment_id=? "
+                "ORDER BY day DESC LIMIT 1",
+                (deployment_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT day, packages FROM scans WHERE deployment_id=? "
+                "AND day<=? ORDER BY day DESC LIMIT 1",
+                (deployment_id, day),
+            ).fetchone()
+        if row is None:
+            return [], None
+        pkgs = [(p, parse_version(v)) for p, v in json.loads(row["packages"])]
+        pkgs.sort(key=lambda t: t[0])
+        return pkgs, row["day"]
+
+    def packages_as_of(self, conn, deployment_id, day):
+        """Packages the deployment ran at the end of the given day."""
+        return self.current_packages(conn, deployment_id, day=day)[0]
+
+    # -- tokens --------------------------------------------------------------
+    def current_token(self, conn, role, team_id=None):
+        q = "SELECT * FROM current_token WHERE role=?"
+        args = [role]
+        if team_id is not None:
+            q += " AND team_id=?"
+            args.append(team_id)
+        return conn.execute(q, args).fetchone()
+
+    def token_lookup(self, conn, token):
+        """Return (role, team_id) for a token, or None."""
+        row = conn.execute(
+            "SELECT role, team_id FROM token_hist WHERE token=?", (token,)
+        ).fetchone()
+        if row is None:
+            return None
+        cur = self.current_token(conn, row["role"], row["team_id"])
+        if cur is not None and cur["token"] == token:
+            return (row["role"], row["team_id"])
+        return None
+
+    def role_of_token(self, conn, token):
+        found = self.token_lookup(conn, token)
+        return found
+
+    def known_token(self, conn, token):
+        return conn.execute(
+            "SELECT 1 FROM token_hist WHERE token=?", (token,)
+        ).fetchone() is not None
+
+    def caller_for(self, conn, token):
+        """(role, team_id) of the caller for this token, or None."""
+        row = conn.execute(
+            "SELECT role, team_id FROM token_hist WHERE token=?", (token,)
+        ).fetchone()
+        if row is None:
+            return None
+        cur = self.current_token(conn, row["role"], row["team_id"])
+        if cur is not None and cur["token"] == token:
+            return (row["role"], row["team_id"])
+        return None
+
+    def tokens_of_caller(self, conn, role, team_id=None):
+        q = "SELECT token FROM token_hist WHERE role=?"
+        args = [role]
+        if team_id is not None:
+            q += " AND team_id=?"
+            args.append(team_id)
+        return [r["token"] for r in conn.execute(q, args).fetchall()]
+
+    # -- exposures -----------------------------------------------------------
+    def _exposure_version(self, conn, deployment_id, day, advisory):
+        """Version (tuple) the deployment runs of the advisory's package on
+        day `day`, or None if it does not run it."""
+        for package, v in self.packages_as_of(conn, deployment_id, day):
+            if package == advisory["package"]:
+                return v
+        return None
+
+    def exposures_open_on(self, conn, day):
+        """All exposures open on `day`: list of dicts (with parsed fields)."""
+        out = []
+        advisories = {a["advisory_id"]: a for a in self.all_advisories(conn)}
+        rows = conn.execute(
+            "SELECT * FROM exposures WHERE closed_day IS NULL OR closed_day > ? "
+            "ORDER BY deployment_id, advisory_id",
+            (day,),
+        ).fetchall()
+        for row in rows:
+            row = dict(row)
+            adv = advisories.get(row["advisory_id"])
+            if adv is None:
+                continue
+            row["advisory"] = adv
+            row["exploited"] = adv["exploited_day"] is not None
+            row["overdue"] = self.highest_day(conn) > row["fix_by"]
+            out.append(row)
+        out.sort(key=lambda r: (r["deployment_id"], r["advisory_id"]))
+        return out
+
+    def weight_of(self, conn, row, day):
+        crit, _windows = self.criticality_at(conn, row["deployment_id"], day)
+        if crit is None:
+            return 0
+        adv = row["advisory"]
+        w = crit * adv["severity"]
+        if adv["exploited_day"] is not None and adv["exploited_day"] <= day:
+            w *= 10
+        if day > row["fix_by"]:
+            w *= 5
+        return w
+
+    def open_exposure_row(self, conn, deployment_id, advisory_id, day):
+        row = conn.execute(
+            "SELECT * FROM exposures WHERE deployment_id=? AND advisory_id=? "
+            "AND (closed_day IS NULL OR closed_day > ?) AND opened_day <= ? "
+            "ORDER BY opened_day DESC LIMIT 1",
+            (deployment_id, advisory_id, day, day),
+        ).fetchone()
+        if row is None:
+            return None
+        row = dict(row)
+        adv = self.advisory(conn, advisory_id)
+        row["advisory"] = adv
+        row["exploited"] = adv["exploited_day"] is not None
+        row["overdue"] = self.highest_day(conn) > row["fix_by"]
+        return row
+
+    def fix_by_for(self, severity, opened_day):
+        if severity >= 90:
+            return opened_day + 7
+        if severity >= 70:
+            return opened_day + 30
+        if severity >= 40:
+            return opened_day + 90
+        return opened_day + 180
+
+    def recompute_exposures(self, conn, deployment_id, trigger_day,
+                            advisory_ids=None):
+        """Update the exposure table for one deployment considering all
+        advisories for its currently-run packages (or a subset)."""
+        advisories = self.all_advisories(conn)
+        pkgs, _last = self.current_packages(conn, deployment_id)
+        pkg_set = {p for p, _ in pkgs}
+        relevant = [
+            a for a in advisories
+            if a["package"] in pkg_set
+            and (advisory_ids is None or a["advisory_id"] in advisory_ids)
+        ]
+        for adv in relevant:
+            self._recompute_one(conn, deployment_id, adv, trigger_day)
+
+    def _recompute_one(self, conn, deployment_id, adv, trigger_day):
+        """Maintain the exposure row for (deployment, advisory) given that
+        something changed on or before trigger_day."""
+        # Find the exposure state as of the last scan day.
+        scans = conn.execute(
+            "SELECT day FROM scans WHERE deployment_id=? AND day<=? "
+            "ORDER BY day DESC LIMIT 1",
+            (deployment_id, trigger_day),
+        ).fetchone()
+        if scans is None:
+            # No scans: the deployment runs nothing.
+            self._close_open_if_any(conn, deployment_id, adv["advisory_id"],
+                                    trigger_day)
+            return
+        last_scan_day = scans["day"]
+        inside = self._runs_inside(conn, deployment_id, adv, last_scan_day)
+        # The exposure state can only have changed from last_scan_day to
+        # trigger_day. Between those days nothing except advisory
+        # publication can change "inside" (scans only land on their day).
+        if inside:
+            self._ensure_open(conn, deployment_id, adv, last_scan_day)
+        else:
+            # It may have opened and closed within (last_scan_day, trigger_day]
+            # if the advisory was published in between. Check the publication.
+            open_day = self._open_day(conn, deployment_id, adv)
+            if open_day is not None and last_scan_day < open_day <= trigger_day:
+                # It opened (publication) then the scan closed it.
+                self._close_open_if_any(conn, deployment_id,
+                                        adv["advisory_id"], last_scan_day)
+                self._ensure_open(conn, deployment_id, adv, open_day)
+                self._close_open_if_any(conn, deployment_id,
+                                        adv["advisory_id"], trigger_day)
+            else:
+                self._close_open_if_any(conn, deployment_id,
+                                        adv["advisory_id"], trigger_day)
+
+    def _runs_inside(self, conn, deployment_id, adv, day):
+        for package, v in self.packages_as_of(conn, deployment_id, day):
+            if package == adv["package"]:
+                return ranges_contain(v, adv["ranges"])
+        return False
+
+    def _open_day(self, conn, deployment_id, adv):
+        """Day the exposure opened, or None. An exposure opens on the day
+        the deployment started running a version inside a range. That happens
+        through a scan (the scan's day) or through advisory publication (the
+        advisory's published_day, if the deployment already ran such a
+        version)."""
+        scan_row = conn.execute(
+            "SELECT day, packages FROM scans WHERE deployment_id=? "
+            "ORDER BY day DESC LIMIT 1",
+            (deployment_id,),
+        ).fetchone()
+        if scan_row is None:
+            return None
+        packages = {p: parse_version(v) for p, v in json.loads(scan_row["packages"])}
+        v = packages.get(adv["package"])
+        if v is None:
+            return None
+        if not ranges_contain(v, adv["ranges"]):
+            return None
+        # It currently runs a version inside a range. When did that start?
+        # It started on the day the latest scan reported this version, unless
+        # the advisory was published later.
+        return max(scan_row["day"], adv["published_day"])
+
+    def _ensure_open(self, conn, deployment_id, adv, day):
+        """Ensure an exposure is open as of `day` (deployment currently runs
+        an inside version). `day` is the day it should be open from."""
+        row = self.open_exposure_row(conn, deployment_id, adv["advisory_id"], day)
+        if row is not None:
+            return
+        version = None
+        for package, v in self.current_packages(conn, deployment_id)[0]:
+            if package == adv["package"]:
+                version = v
+        if version is None:
+            return
+        # It must be open from its open day:
+        open_day = max(day, adv["published_day"])
+        # But if an earlier exposure was closed after being open, the
+        # exposure reopened on `day`. In either case the open day we record
+        # is the day rule 2 started to hold from the deployment's current
+        # running state.
+        fix_by = self.fix_by_for(adv["severity"], open_day)
+        conn.execute(
+            "INSERT INTO exposures(deployment_id, advisory_id, package, "
+            "version, opened_day, closed_day, fix_by) "
+            "VALUES(?, ?, ?, ?, ?, NULL, ?)",
+            (
+                deployment_id,
+                adv["advisory_id"],
+                adv["package"],
+                ".".join(map(str, version)),
+                open_day,
+                fix_by,
+            ),
+        )
+
+    def _close_open_if_any(self, conn, deployment_id, advisory_id, day):
+        row = conn.execute(
+            "SELECT * FROM exposures WHERE deployment_id=? AND advisory_id=? "
+            "AND closed_day IS NULL",
+            (deployment_id, advisory_id),
+        ).fetchone()
+        if row is None:
+            return
+        # Only close if it is actually open at `day` (it was opened <= day).
+        if row["opened_day"] <= day:
+            conn.execute(
+                "UPDATE exposures SET closed_day=? WHERE deployment_id=? AND "
+                "advisory_id=? AND opened_day=?",
+                (day, deployment_id, advisory_id, row["opened_day"]),
+            )
+
+    # -- plans --------------------------------------------------------------
+    def plan_for_day(self, conn, day):
+        return conn.execute(
+            "SELECT * FROM plans WHERE day=?", (day,)
+        ).fetchone()
+
+    # -- idempotency ---------------------------------------------------------
+    def idem_get(self, conn, scope, key):
+        return conn.execute(
+            "SELECT * FROM idem WHERE scope=? AND key=?", (scope, key)
+        ).fetchone()
+
+    def idem_put(self, conn, scope, key, path, body, status, resp):
+        conn.execute(
+            "INSERT INTO idem(scope, key, path, body, status, resp) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (scope, key, path, body, status, resp),
+        )
+
+    # -- reset ---------------------------------------------------------------
+    def wipe(self, conn):
+        for table in (
+            "exposures", "plans", "idem", "token_hist", "current_token",
+            "scans", "advisories", "releases", "dep_versions", "deployments",
+            "teams", "meta",
+        ):
+            conn.execute("DELETE FROM " + table)
