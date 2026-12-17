@@ -487,9 +487,10 @@ class State:
         out = []
         advisories = {a["advisory_id"]: a for a in self.all_advisories(conn)}
         rows = conn.execute(
-            "SELECT * FROM exposures WHERE closed_day IS NULL OR closed_day > ? "
+            "SELECT * FROM exposures WHERE opened_day <= ? "
+            "AND (closed_day IS NULL OR closed_day > ?) "
             "ORDER BY deployment_id, advisory_id",
-            (day,),
+            (day, day),
         ).fetchall()
         for row in rows:
             row = dict(row)
