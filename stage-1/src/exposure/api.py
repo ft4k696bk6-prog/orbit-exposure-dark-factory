@@ -509,8 +509,14 @@ class Api:
         for p in pkgs:
             if not self.state.release_exists(conn, p["package"], p["version"]):
                 raise Conflict("unknown_release")
+        # A later scan of the same day replaces the earlier one (spec §8:
+        # a scan "replaces everything the deployment runs"), so upsert on
+        # (deployment_id, day). Concurrent same-day scans are serialized by
+        # the single writer transaction; whichever commits last wins, and
+        # none of them can raise an integrity error (spec §1/§2).
         conn.execute(
-            "INSERT INTO scans(deployment_id, day, packages) VALUES(?, ?, ?)",
+            "INSERT INTO scans(deployment_id, day, packages) VALUES(?, ?, ?) "
+            "ON CONFLICT(deployment_id, day) DO UPDATE SET packages=excluded.packages",
             (dep, day,
              json.dumps([[p["package"], p["version"]] for p in pkgs])),
         )
