@@ -409,8 +409,12 @@ class State:
         # Withdrawal: covers nothing after withdrawal.
         if a["withdrawn_day"] is not None and a["withdrawn_day"] <= day:
             return a, False
-        # Before publication: covers nothing.
-        if a["published_day"] > day:
+        # Before publication: covers nothing. For a known read, the
+        # publication must be at or before known_day (the service knew it
+        # at end of known_day) — not at or before day (which may be
+        # earlier than known_day).
+        pub_check_day = known_day if known_day is not None else day
+        if a["published_day"] > pub_check_day:
             return a, False
         # Start from the immutable published values.
         a = dict(a)
@@ -463,6 +467,27 @@ class State:
                     )
             if am["severity"] is not None:
                 a["severity"] = am["severity"]
+            else:
+                # Ranges-only amendment: the severity is the one from the
+                # last amendment that set it (or the published value).
+                sev_q = (
+                    "SELECT severity FROM advisory_amendments "
+                    "WHERE advisory_id=? AND day<=? AND severity IS NOT NULL "
+                    "ORDER BY day DESC LIMIT 1"
+                )
+                sev_args = (advisory_id, day)
+                if known_day is not None:
+                    sev_q = (
+                        "SELECT severity FROM advisory_amendments "
+                        "WHERE advisory_id=? AND day<=? AND day<=? "
+                        "AND severity IS NOT NULL "
+                        "ORDER BY day DESC LIMIT 1"
+                    )
+                    sev_args = (advisory_id, day, known_day)
+                sev_row = conn.execute(sev_q, sev_args).fetchone()
+                if sev_row is not None:
+                    a["severity"] = sev_row["severity"]
+                # else: keep the published severity (already set above)
         return a, True
 
     def last_scan_day(self, conn, deployment_id):
@@ -829,6 +854,18 @@ class State:
             # advisory's severity ON THE DAY READ.
             row["fix_by"] = self.fix_by_for(adv_at["severity"],
                                             row["opened_day"])
+            # D-S4-5: the version is the one the deployment ran at end of
+            # `day` (the row's stored version is the opened-day version).
+            srow = conn.execute(
+                "SELECT packages FROM scans WHERE deployment_id=? "
+                "AND day<=? ORDER BY day DESC LIMIT 1",
+                (row["deployment_id"], day),
+            ).fetchone()
+            if srow is not None:
+                for e2, p2, vtext in json.loads(srow["packages"]):
+                    if e2 == row["ecosystem"] and p2 == row["package"]:
+                        row["version"] = vtext
+                        break
             accepted_until = self.acceptance_for(
                 conn, row["deployment_id"], row["advisory_id"], day)
             row["accepted_until"] = accepted_until
@@ -853,21 +890,16 @@ class State:
         amendment or withdrawal from rewriting a past read (D-S4-1).
         `fix_by` uses the advisory's severity as of `day`;
         `accepted_until`/`overdue` are relative to `day`."""
+        # Advisories visible: published by the day read (or by known_day
+        # for a known read — the service knew it at end of known_day).
+        adv_day = known_day if known_day is not None else day
         out = []
         for d in self.all_deployments(conn):
             dep_id = d["deployment_id"]
-            # What the deployment runs at the end of `day`.
-            pkgs, _last = self.current_packages(conn, dep_id, day=day)
-            for a in self.advisories_at_parsed(conn, day):
+            for a in self.advisories_at_parsed(conn, adv_day):
                 if known_day is not None and a["published_day"] > known_day:
                     # Not yet known at the end of `known_day`: nothing is
-                    # open as known there (the intervals below would all
-                    # start after `known_day` anyway).
-                    continue
-                # Only advisories on a package the deployment runs up to
-                # `day` can be open on `day` (rule 2 needs the package).
-                if not any(e == a["ecosystem"] and p == a["package"]
-                           for e, p, _v in pkgs):
+                    # open as known there.
                     continue
                 # Intervals over the event set known at `known_day`
                 # (or now): a late amendment/withdrawal never reshapes
@@ -875,6 +907,11 @@ class State:
                 intervals = self._intervals_for(conn, dep_id, a,
                                                 known_day=known_day)
                 for open_day, close_day in intervals:
+                    # The exposure opens when the deployment first runs
+                    # an in-range version. The advisory's publication
+                    # day is already in the event set (it's added to
+                    # `days` in _intervals_for), so the interval's
+                    # open_day is the first day BOTH conditions hold.
                     if open_day > day or (close_day is not None
                                           and close_day <= day):
                         continue

@@ -74,6 +74,10 @@ class Api:
                     or clean == "/yanks" \
                     or (clean.startswith("/advisories/")
                         and clean.endswith("/exploited")) \
+                    or (clean.startswith("/advisories/")
+                        and clean.endswith("/amendments")) \
+                    or (clean.startswith("/advisories/")
+                        and clean.endswith("/withdrawal")) \
                     or (clean.startswith("/deployments/")
                         and clean.endswith("/scans")):
                 return False
