@@ -921,11 +921,15 @@ class State:
                         conn, a["advisory_id"], day, known_day=known_day)
                     if adv_at is None or not covers:
                         continue
+                    # D-S4-3: the running version at the moment is the
+                    # latest scan at or before the read day (as_of), not
+                    # at or before the open day. `known` governs which
+                    # requests were accepted, not which scan is running.
                     version_text = "0.0.0"
                     srow = conn.execute(
                         "SELECT packages FROM scans WHERE deployment_id=? "
                         "AND day<=? ORDER BY day DESC LIMIT 1",
-                        (dep_id, open_day),
+                        (dep_id, day),
                     ).fetchone()
                     if srow is not None:
                         for e2, p2, vtext in json.loads(srow["packages"]):
