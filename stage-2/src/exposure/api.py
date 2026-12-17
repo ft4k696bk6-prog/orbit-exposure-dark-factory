@@ -65,9 +65,10 @@ class Api:
         if role == ROLE_OPS:
             # Ops may: ask for plans, change deployments, give new tokens,
             # read every deployment, exposure and advisory, and the summary
-            # (spec §5). Ops must NOT publish (feed-only) or scan
-            # (scanner-only).
+            # (spec §5). Ops must NOT publish (feed-only), scan
+            # (scanner-only), or yank (feed-only, spec stage-2 line 139).
             if clean == "/releases" or clean == "/advisories" \
+                    or clean == "/yanks" \
                     or (clean.startswith("/advisories/")
                         and clean.endswith("/exploited")) \
                     or (clean.startswith("/deployments/")
@@ -994,6 +995,172 @@ class Api:
         return 200, doc
 
     # ------------------------------------------------------------------
+    # Import document shape validation (D5: malformed doc -> 422, not 500)
+    # ------------------------------------------------------------------
+    def _validate_import_doc(self, doc, v2, yanks, freezes):
+        """Validate the structural shape of an import document before any
+        write, so a malformed doc is 422 and changes nothing."""
+        # highest_day
+        as_int(doc["highest_day"], "highest_day", 0)
+        # teams
+        if not isinstance(doc["teams"], list):
+            raise ValidationError("teams must be a list")
+        for t in doc["teams"]:
+            if not isinstance(t, dict) or set(t.keys()) != {"team_id"}:
+                raise ValidationError("invalid team in import")
+            check_id(t["team_id"], "team_id")
+        # deployments
+        if not isinstance(doc["deployments"], list):
+            raise ValidationError("deployments must be a list")
+        for d in doc["deployments"]:
+            if not isinstance(d, dict) or set(d.keys()) != {
+                    "deployment_id", "team_id", "criticality", "windows"}:
+                raise ValidationError("invalid deployment in import")
+            check_id(d["deployment_id"], "deployment_id")
+            check_id(d["team_id"], "team_id")
+            as_int(d["criticality"], "criticality", 1, 5)
+            windows_from(d["windows"])
+        # releases
+        if not isinstance(doc["releases"], list):
+            raise ValidationError("releases must be a list")
+        for r in doc["releases"]:
+            if not isinstance(r, dict):
+                raise ValidationError("invalid release in import")
+            if "package" not in r or "version" not in r or "day" not in r:
+                raise ValidationError("release missing required field")
+            eco = check_ecosystem(r.get("ecosystem"))
+            check_package_name(r["package"])
+            parse_version(eco, r["version"])
+            as_int(r["day"], "day", 0)
+        # advisories
+        if not isinstance(doc["advisories"], list):
+            raise ValidationError("advisories must be a list")
+        for a in doc["advisories"]:
+            if not isinstance(a, dict):
+                raise ValidationError("invalid advisory in import")
+            for k in ("advisory_id", "package", "ranges", "severity",
+                      "likelihood", "published_day", "exploited_day"):
+                if k not in a:
+                    raise ValidationError(
+                        "advisory missing required field: %s" % k)
+            eco = check_ecosystem(a.get("ecosystem"))
+            check_id(a["advisory_id"], "advisory_id")
+            check_package_name(a["package"])
+            parse_ranges(a["ranges"], eco)
+            as_int(a["severity"], "severity", 0, 100)
+            as_int(a["likelihood"], "likelihood", 0, 1000)
+            as_int(a["published_day"], "published_day", 0)
+            # exploited_day may be null
+            if a["exploited_day"] is not None:
+                as_int(a["exploited_day"], "exploited_day", 0)
+        # scans: entries must be objects with package/version (D5)
+        if not isinstance(doc["scans"], list):
+            raise ValidationError("scans must be a list")
+        for s in doc["scans"]:
+            if not isinstance(s, dict):
+                raise ValidationError("invalid scan in import")
+            for k in ("deployment_id", "day", "packages"):
+                if k not in s:
+                    raise ValidationError(
+                        "scan missing required field: %s" % k)
+            check_id(s["deployment_id"], "deployment_id")
+            as_int(s["day"], "day", 0)
+            if not isinstance(s["packages"], list):
+                raise ValidationError("scan packages must be a list")
+            for p in s["packages"]:
+                if not isinstance(p, dict) or set(p.keys()) not in (
+                        {"package", "version"},
+                        {"ecosystem", "package", "version"}):
+                    raise ValidationError("invalid package entry in import")
+                eco = check_ecosystem(p.get("ecosystem"))
+                check_package_name(p["package"])
+                parse_version(eco, p["version"])
+        # dep_versions
+        if not isinstance(doc["dep_versions"], list):
+            raise ValidationError("dep_versions must be a list")
+        for dv in doc["dep_versions"]:
+            if not isinstance(dv, dict) or set(dv.keys()) != {
+                    "deployment_id", "valid_from", "criticality", "windows"}:
+                raise ValidationError("invalid dep_version in import")
+            check_id(dv["deployment_id"], "deployment_id")
+            as_int(dv["valid_from"], "valid_from", 0)
+            as_int(dv["criticality"], "criticality", 1, 5)
+            windows_from(dv["windows"])
+        # current_tokens
+        if not isinstance(doc["current_tokens"], list):
+            raise ValidationError("current_tokens must be a list")
+        for ct in doc["current_tokens"]:
+            if not isinstance(ct, dict) or set(ct.keys()) != {
+                    "role", "team_id", "token"}:
+                raise ValidationError("invalid current_token in import")
+            if not isinstance(ct["token"], str) or not ct["token"]:
+                raise ValidationError("token must be a non-empty string")
+        # token_hist
+        if not isinstance(doc["token_hist"], list):
+            raise ValidationError("token_hist must be a list")
+        for th in doc["token_hist"]:
+            if not isinstance(th, dict) or set(th.keys()) != {
+                    "token", "role", "team_id"}:
+                raise ValidationError("invalid token_hist entry in import")
+            if not isinstance(th["token"], str) or not th["token"]:
+                raise ValidationError("token must be a non-empty string")
+        # idem
+        if not isinstance(doc["idem"], list):
+            raise ValidationError("idem must be a list")
+        for i in doc["idem"]:
+            if not isinstance(i, dict) or set(i.keys()) != {
+                    "scope", "key", "path", "body", "status", "resp"}:
+                raise ValidationError("invalid idem entry in import")
+        # plans
+        if not isinstance(doc["plans"], list):
+            raise ValidationError("plans must be a list")
+        for p in doc["plans"]:
+            if not isinstance(p, dict) or set(p.keys()) != {
+                    "day", "slots", "upgrades"}:
+                raise ValidationError("invalid plan in import")
+            as_int(p["day"], "day", 0)
+            as_int(p["slots"], "slots", 0, 1000)
+        # yanks (v2 only)
+        for y in yanks:
+            if not isinstance(y, dict):
+                raise ValidationError("invalid yank in import")
+            for k in ("package", "version", "day"):
+                if k not in y:
+                    raise ValidationError(
+                        "yank missing required field: %s" % k)
+            eco = check_ecosystem(y.get("ecosystem"))
+            check_package_name(y["package"])
+            parse_version(eco, y["version"])
+            as_int(y["day"], "day", 0)
+        # freezes (v2 only)
+        for f in freezes:
+            if not isinstance(f, dict) or set(f.keys()) != {
+                    "deployment_id", "from_day", "until_day", "day"}:
+                raise ValidationError("invalid freeze in import")
+            check_id(f["deployment_id"], "deployment_id")
+            as_int(f["from_day"], "from_day", 0)
+            as_int(f["until_day"], "until_day", 0)
+            as_int(f["day"], "day", 0)
+        # exposures
+        if not isinstance(doc["exposures"], list):
+            raise ValidationError("exposures must be a list")
+        for e in doc["exposures"]:
+            if not isinstance(e, dict):
+                raise ValidationError("invalid exposure in import")
+            for k in ("deployment_id", "advisory_id", "package",
+                      "version", "opened_day", "closed_day", "fix_by"):
+                if k not in e:
+                    raise ValidationError(
+                        "exposure missing required field: %s" % k)
+            check_id(e["deployment_id"], "deployment_id")
+            check_id(e["advisory_id"], "advisory_id")
+            eco = check_ecosystem(e.get("ecosystem"))
+            check_package_name(e["package"])
+            as_int(e["opened_day"], "opened_day", 0)
+            if e["closed_day"] is not None:
+                as_int(e["closed_day"], "closed_day", 0)
+
+    # ------------------------------------------------------------------
     # POST /_test/import
     # ------------------------------------------------------------------
     def import_state(self, conn, req):
@@ -1011,6 +1178,7 @@ class Api:
         v2 = doc.get("version") == 2
         yanks = doc.get("yanks", []) if v2 else []
         freezes = doc.get("freezes", []) if v2 else []
+        self._validate_import_doc(doc, v2, yanks, freezes)
         with self.store.write(timeout_ms=10000) as w:
             self.state.wipe(w)
             Store._meta_set(w, "highest_day", doc["highest_day"])

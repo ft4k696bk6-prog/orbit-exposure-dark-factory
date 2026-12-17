@@ -523,7 +523,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             caller = api.state.caller_for(conn, req.token)
             if caller is None:
                 return self._error(401, "unauthenticated")
-            if not api._may(caller[0], caller[1], "GET", path, path_ids):
+            # /_test/fleet is the dashboard's data source: the full fleet
+            # (every deployment + exposure + summary) is an OPS read
+            # (stage-1 §5/§9). Only OPS gets 200; team/feed/scanner are 403.
+            if caller[0] != "ops":
                 return self._error(403, "forbidden")
             req.caller = caller
             handler = getattr(api, "fleet")
