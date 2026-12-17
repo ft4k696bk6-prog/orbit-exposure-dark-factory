@@ -404,14 +404,26 @@ class State:
 
     def recompute_exposures(self, conn, deployment_id, trigger_day,
                             advisory_ids=None):
-        """Update the exposure table for one deployment considering all
-        advisories for its currently-run packages (or a subset)."""
+        """Update the exposure table for one deployment.
+
+        Considers every advisory on a package the deployment currently runs
+        (which may open or refresh an exposure) AND every advisory that has
+        an exposure row for this deployment (which must be closed when the
+        deployment stopped running that package or moved outside the ranges —
+        spec §8: an empty scan means the deployment runs nothing, so rule 2
+        stops holding and the exposure closes).
+        """
         advisories = self.all_advisories(conn)
         pkgs, _last = self.current_packages(conn, deployment_id)
         pkg_set = {p for p, _ in pkgs}
+        rows = conn.execute(
+            "SELECT DISTINCT advisory_id FROM exposures WHERE deployment_id=?",
+            (deployment_id,),
+        ).fetchall()
+        exposed = {r["advisory_id"] for r in rows}
         relevant = [
             a for a in advisories
-            if a["package"] in pkg_set
+            if (a["package"] in pkg_set or a["advisory_id"] in exposed)
             and (advisory_ids is None or a["advisory_id"] in advisory_ids)
         ]
         for adv in relevant:
@@ -488,6 +500,25 @@ class State:
         an inside version). `day` is the day it should be open from."""
         row = self.open_exposure_row(conn, deployment_id, adv["advisory_id"], day)
         if row is not None:
+            # The exposure is open. Its `version` must always be the version
+            # the deployment runs (spec §9); a rescan that changes the
+            # running version while the exposure stays open must refresh it
+            # (opened_day and fix_by are untouched — spec §1 rule 5).
+            cur = None
+            for package, v in self.current_packages(conn, deployment_id)[0]:
+                if package == adv["package"]:
+                    cur = v
+                    break
+            if cur is not None:
+                version = ".".join(map(str, cur))
+                if row["version"] != version:
+                    conn.execute(
+                        "UPDATE exposures SET version=? "
+                        "WHERE deployment_id=? AND advisory_id=? AND "
+                        "opened_day=? AND closed_day IS NULL",
+                        (version, deployment_id, adv["advisory_id"],
+                         row["opened_day"]),
+                    )
             return
         version = None
         for package, v in self.current_packages(conn, deployment_id)[0]:

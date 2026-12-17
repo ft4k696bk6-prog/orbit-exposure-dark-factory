@@ -299,7 +299,12 @@ class _Req:
         self.token = token
         self.idem_key = idem_key
         self.caller = None
-        self.body = json.loads(raw_body) if raw_body else None
+        # A body that is not valid JSON is a malformed body (422 at the
+        # point the handler validates it), never a 500 here.
+        try:
+            self.body = json.loads(raw_body) if raw_body else None
+        except Exception:
+            self.body = None
 
 
 class ApiHandler(BaseHTTPRequestHandler):
@@ -400,7 +405,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                        path_ids):
         try:
             if handler_name == "reset":
-                body = json.loads(raw_body) if raw_body else None
+                try:
+                    body = json.loads(raw_body) if raw_body else None
+                except Exception:
+                    # A body that is not valid JSON is a malformed body:
+                    # 422 validation_failed (spec §4), not 500.
+                    raise ValidationError("body must be a JSON object")
                 _validate_reset_body(body)
                 req = _Req(path, query, raw_body, path_ids, None, None)
                 status, body_out = self.app.api.reset(None, req)

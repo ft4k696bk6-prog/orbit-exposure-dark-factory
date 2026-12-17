@@ -59,7 +59,18 @@ class Api:
     def _may(self, role, team_id, method, path, path_ids):
         if path == "/health" or path.startswith("/_test/"):
             return True
+        clean = path.split("?")[0]
         if role == ROLE_OPS:
+            # Ops may: ask for plans, change deployments, give new tokens,
+            # read every deployment, exposure and advisory, and the summary
+            # (spec §5). Ops must NOT publish (feed-only) or scan
+            # (scanner-only).
+            if clean == "/releases" or clean == "/advisories" \
+                    or (clean.startswith("/advisories/")
+                        and clean.endswith("/exploited")) \
+                    or (clean.startswith("/deployments/")
+                        and clean.endswith("/scans")):
+                return False
             return True
         if role == ROLE_FEED:
             return path in ("/releases", "/advisories") or (
