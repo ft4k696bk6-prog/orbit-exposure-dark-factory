@@ -751,13 +751,17 @@ class Api:
                     if (r["deployment_id"], r["advisory_id"]) > after_key]
 
         # With as_of, the version is the one the deployment ran at end of
-        # that day, from the scan that opened the exposure (the exposure
-        # row's version may have been refreshed by a later scan).
+        # that day (the exposure row's version may have been refreshed by a
+        # later scan).
         if as_of is not None:
             for r in rows:
-                r["version"] = self._version_text_opening_scan(
-                    conn, r["deployment_id"], r["ecosystem"], r["package"],
-                    r["opened_day"], as_of)
+                pkgs_asof, _ = self.state.current_packages(
+                    conn, r["deployment_id"], day=as_of)
+                for e, p, v in pkgs_asof:
+                    if e == r["ecosystem"] and p == r["package"]:
+                        r["version"] = self._stored_version_text_at(
+                            conn, r["deployment_id"], e, p, as_of)
+                        break
 
         page = rows[:limit]
         has_more = len(rows) > limit
@@ -796,23 +800,6 @@ class Api:
         row = conn.execute(
             "SELECT packages FROM scans WHERE deployment_id=? AND day<=? "
             "ORDER BY day DESC LIMIT 1", (deployment_id, day)
-        ).fetchone()
-        if row is None:
-            return None
-        for e, p, vtext in json.loads(row["packages"]):
-            if e == eco and p == package:
-                return vtext
-        return None
-
-    def _version_text_opening_scan(self, conn, deployment_id, eco, package,
-                                   opened_day, as_of):
-        """The version text the deployment ran at end of `as_of`, as seen by
-        the scan that opened the exposure (the latest scan at or before
-        `as_of` that is no later than the exposure's `opened_day`)."""
-        row = conn.execute(
-            "SELECT packages FROM scans WHERE deployment_id=? AND day<=? "
-            "AND day<=? ORDER BY day DESC LIMIT 1",
-            (deployment_id, as_of, opened_day),
         ).fetchone()
         if row is None:
             return None
