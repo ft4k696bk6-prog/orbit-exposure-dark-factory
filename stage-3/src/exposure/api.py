@@ -1504,7 +1504,7 @@ class Api:
     # ------------------------------------------------------------------
     # Import document shape validation (D5: malformed doc -> 422, not 500)
     # ------------------------------------------------------------------
-    def _validate_import_doc(self, doc, v2, yanks, freezes):
+    def _validate_import_doc(self, doc, v3, yanks, freezes):
         """Validate the structural shape of an import document before any
         write, so a malformed doc is 422 and changes nothing."""
         # highest_day
@@ -1539,6 +1539,22 @@ class Api:
             check_package_name(r["package"])
             parse_version(eco, r["version"])
             as_int(r["day"], "day", 0)
+            if "requires" in r:
+                if not v3:
+                    # A stage-2 (v2) doc's releases require nothing, so a
+                    # requires key on a v2/v1 release is a foreign
+                    # document: 422, state unchanged (D-S3-1).
+                    raise ValidationError(
+                        "import release must not carry requires")
+                else:
+                    # A v3 release's requires must be a well-formed list
+                    # for its ecosystem.
+                    parsed = parse_requires(
+                        r["requires"], eco, r["package"])
+                    if len(parsed) != len(set(
+                            x["package"] for x in parsed)):
+                        raise ValidationError(
+                            "duplicate requirement in import release")
         # advisories
         if not isinstance(doc["advisories"], list):
             raise ValidationError("advisories must be a list")
@@ -1596,21 +1612,38 @@ class Api:
         # current_tokens
         if not isinstance(doc["current_tokens"], list):
             raise ValidationError("current_tokens must be a list")
+        seen_tokens = set()
+        seen_token_values = set()
         for ct in doc["current_tokens"]:
             if not isinstance(ct, dict) or set(ct.keys()) != {
                     "role", "team_id", "token"}:
                 raise ValidationError("invalid current_token in import")
             if not isinstance(ct["token"], str) or not ct["token"]:
                 raise ValidationError("token must be a non-empty string")
+            # Duplicate (role, team_id) would violate the schema's UNIQUE
+            # constraint; a duplicate token would make two rows claim the
+            # same bearer. Both are 422, not a 500 mid-write.
+            if (ct["role"], ct["team_id"]) in seen_tokens:
+                raise ValidationError("duplicate current_token in import")
+            seen_tokens.add((ct["role"], ct["team_id"]))
+            if ct["token"] in seen_token_values:
+                raise ValidationError("duplicate token in import")
+            seen_token_values.add(ct["token"])
         # token_hist
         if not isinstance(doc["token_hist"], list):
             raise ValidationError("token_hist must be a list")
+        seen_hist_tokens = set()
         for th in doc["token_hist"]:
             if not isinstance(th, dict) or set(th.keys()) != {
                     "token", "role", "team_id"}:
                 raise ValidationError("invalid token_hist entry in import")
             if not isinstance(th["token"], str) or not th["token"]:
                 raise ValidationError("token must be a non-empty string")
+            # token_hist.token is PRIMARY KEY: a duplicate is 422, not a
+            # 500 mid-write.
+            if th["token"] in seen_hist_tokens:
+                raise ValidationError("duplicate token in import")
+            seen_hist_tokens.add(th["token"])
         # idem
         if not isinstance(doc["idem"], list):
             raise ValidationError("idem must be a list")
@@ -1687,7 +1720,20 @@ class Api:
         v3 = doc_ver == 3
         yanks = doc.get("yanks", []) if (v2 or v3) else []
         freezes = doc.get("freezes", []) if (v2 or v3) else []
-        self._validate_import_doc(doc, v2 or v3, yanks, freezes)
+        self._validate_import_doc(doc, v3, yanks, freezes)
+        # Strict shape: reject any top-level key the doc's version does not
+        # define (e.g. a v3 export's "yanks"/"freezes" in a v1 doc), so a
+        # shape-mismatched document is 422 instead of a 500 mid-write.
+        allowed = {
+            "format", "version", "highest_day", "teams", "deployments",
+            "releases", "advisories", "scans", "dep_versions",
+            "current_tokens", "token_hist", "idem", "plans", "exposures",
+        }
+        if v2 or v3:
+            allowed |= {"yanks", "freezes"}
+        extra = set(doc.keys()) - allowed
+        if extra:
+            raise ValidationError("unexpected field: %s" % sorted(extra)[0])
         with self.store.write(timeout_ms=10000) as w:
             self.state.wipe(w)
             Store._meta_set(w, "highest_day", doc["highest_day"])
